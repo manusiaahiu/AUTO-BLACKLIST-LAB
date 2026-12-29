@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Artefact</title>
+<style>
+:root{font:16px/1.5 system-ui,sans-serif;color:#17283c;background:#f4f7fa;color-scheme:light;--line:#d8e2ec;--blue:#1753ad;--quiet:#455c73}
+*{box-sizing:border-box}
+body{margin:0}
+main{width:min(920px,100% - 36px);margin:48px auto}
+h1{font-size:2.35rem;line-height:1.1;letter-spacing:-.045em;margin:0 0 10px}
+h2{margin:0;font-size:1rem}
+p{margin:0;color:var(--quiet)}
+form{margin:22px 0 18px}
+label{font-weight:650;display:block;margin-bottom:7px}
+textarea{display:block;width:100%;resize:vertical;min-height:116px;padding:11px 12px;border:1px solid #aebfd1;border-radius:8px;background:#fff;color:inherit;font:1rem/1.5 ui-monospace,Consolas,monospace}
+button,a{font:650 .88rem/1.25 system-ui,sans-serif}
+button,.output-link{display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:7px 10px;border:1px solid #bfcfdf;border-radius:7px;background:#fff;color:#1a436f;text-decoration:none;cursor:pointer}
+button:hover,.output-link:hover{background:#eaf1f9}
+:focus-visible{outline:3px solid #619dec;outline-offset:2px}
+button:disabled{opacity:.55;cursor:wait}
+.primary{background:var(--blue);border-color:var(--blue);color:white}
+.primary:hover{background:#124385}
+.toolbar{display:flex;align-items:center;gap:10px 12px;flex-wrap:wrap;margin-top:10px}
+#status{min-width:140px;color:var(--quiet);font-size:.88rem;overflow-wrap:anywhere}
+#status[data-error=true]{color:#a12632}
+.outputs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+article{background:white;border:1px solid var(--line);border-radius:10px;padding:13px;min-width:0}
+.card-head{display:flex;justify-content:space-between;align-items:center;gap:5px;margin-bottom:8px}
+.count{color:var(--quiet);font-size:.85rem;white-space:nowrap}
+.items{list-style:none;margin:0 0 10px;padding:0;max-height:258px;overflow:auto;background:#f3f7fa;border-radius:6px}
+.items li{display:flex;justify-content:space-between;align-items:center;gap:5px;padding:5px 7px;min-height:34px}
+.items li+li{border-top:1px solid #e0e9f1}
+.items code{font-size:.8rem;overflow-wrap:anywhere}
+.items .empty{font-size:.85rem;color:var(--quiet)}
+.remove{min-height:24px;padding:0 6px;font-size:1rem}
+.actions{display:flex;flex-wrap:wrap;gap:6px}
+.foot{margin-top:15px;font-size:.87rem}
+@media(max-width:660px){main{margin:25px auto}.outputs{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<h1>Artefact</h1>
+<p>Masukkan IP, domain, URL, atau hash. Setiap indikator otomatis masuk ke file TXT yang sesuai.</p>
+<form id="form">
+<label for="input">Indikator</label>
+<textarea id="input" rows="4" required maxlength="110000" placeholder="Satu indikator per baris"></textarea>
+<div class="toolbar"><button id="save" class="primary" type="submit" disabled>Simpan indikator</button><span id="status" role="status"></span></div>
+</form>
+<section class="outputs" id="outputs" aria-label="Output TXT"></section>
+<p class="foot" id="mode">URL disimpan sebagai hostname di domain.txt.</p>
+</main>
+<script>
+'use strict';
+const types = {
+  ip: { title: 'IP Address', path: '/ip.txt', sample: '198.51.100.77', initial: '203.0.113.45' },
+  domain: { title: 'Domain Name', path: '/domain.txt', sample: 'phishing.example.test', initial: 'sinkhole.example.test' },
+  hash: { title: 'Malware Hash', path: '/hash.txt', sample: 'b10a8db164e0754105b7a99be72e3fe5', initial: '900150983cd24fb0d6963f7d28e17f72' }
+};
+
+function ipNumber(ip) {
+  const parts = ip.split('.');
+  return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)
+    ? parts.reduce((value, part) => value * 256 + Number(part), 0) : null;
+}
+
+function ipBounds(entry) {
+  const range = entry.split('-');
+  if (range.length === 2) {
+    const [low, high] = range.map(ipNumber);
+    return low !== null && high !== null && low <= high ? [low, high] : null;
+  }
+  const [ip, bits, extra] = entry.split('/');
+  const number = ipNumber(ip);
+  if (number === null || extra !== undefined) return null;
+  if (bits === undefined) return [number, number];
+  if (!/^(0|[1-9]\d?)$/.test(bits) || Number(bits) > 32) return null;
+  const size = 2 ** (32 - Number(bits));
+  const low = Math.floor(number / size) * size;
+  return [low, low + size - 1];
+}
+
+function normalize(type, entry) {
+  let value = entry.trim().toLowerCase();
+  if (type === 'ip') return ipBounds(value) ? value : null;
+  if (type === 'hash') {
+    value = value.split(/\s+/)[0];
+    return /^(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64})$/.test(value) ? value : null;
+  }
+  if (type === 'domain') {
+    if (/^https?:\/\//i.test(value)) {
+      try { value = new URL(value).hostname; } catch { return null; }
+    }
+    value = value.replace(/\.$/, '');
+    const label = /^[a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?$/;
+    return value.length <= 253 && value.includes('.') && ipNumber(value) === null
+      && value.split('.').every(part => label.test(part)) ? value : null;
+  }
+  return null;
+}
+const form = document.getElementById('form');
+const input = document.getElementById('input');
+const save = document.getElementById('save');
+const status = document.getElementById('status');
+const outputs = document.getElementById('outputs');
+const mode = document.getElementById('mode');
+const standalone = location.protocol === 'file:';
+const cacheKey = 'artefact-offline-v1';
+const feedNames = Object.keys(types);
+let config;
+let room;
+let busy = true;
+let feeds = { ip: [], domain: [], hash: [] };
+
+function announce(message, isError = false) {
+  status.textContent = message;
+  status.dataset.error = String(isError);
+}
+
+function endpoint(path, advertised = false) {
+  const target = new URL(path, (advertised && config.origin) || location.origin);
+  if (config.hosted) target.searchParams.set('lab', room);
+  return target.href;
+}
+
+function parseIndicator(raw) {
+  if (raw.length > 253) return null;
+  const ip = normalize('ip', raw);
+  if (ip) return ['ip', ip];
+  const hash = /^(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64})$/i.test(raw)
+    ? normalize('hash', raw) : null;
+  if (hash) return ['hash', hash];
+  const candidate = /^[^:/\s]+\.[^:/\s]+[/?#]/.test(raw) ? 'https://' + raw : raw;
+  const domain = normalize('domain', candidate);
+  return domain && /[a-z*]/.test(domain.split('.').at(-1)) ? ['domain', domain] : null;
+}
+
+function button(label, action) {
+  const node = document.createElement('button');
+  node.type = 'button';
+  node.textContent = label;
+  node.addEventListener('click', action);
+  return node;
+}
+
+function download(type) {
+  const content = feeds[type].length ? feeds[type].join('\n') + '\n' : '';
+  const objectUrl = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }));
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = types[type].path.slice(1);
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+async function copyFeedUrl(type) {
+  const value = endpoint(types[type].path, true);
+  try {
+    await navigator.clipboard.writeText(value);
+    announce('URL feed disalin.');
+  } catch {
+    window.prompt('Salin URL feed', value);
+  }
+}
+
+function render() {
+  const cards = feedNames.map(type => {
+    const card = document.createElement('article');
+    const head = document.createElement('div');
+    head.className = 'card-head';
+    const name = document.createElement('h2');
+    name.textContent = types[type].path.slice(1);
+    const count = document.createElement('span');
+    count.className = 'count';
+    count.textContent = feeds[type].length + ' entri';
+    head.append(name, count);
+    const list = document.createElement('ul');
+    list.className = 'items';
+    for (const entry of feeds[type]) {
+      const item = document.createElement('li');
+      const text = document.createElement('code');
+      text.textContent = entry;
+      const remove = button('×', () => { void removeIndicator(type, entry); });
+      remove.className = 'remove';
+      remove.setAttribute('aria-label', 'Hapus ' + entry);
+      remove.disabled = busy;
+      item.append(text, remove);
+      list.append(item);
+    }
+    if (!feeds[type].length) {
+      const item = document.createElement('li');
+      item.className = 'empty';
+      item.textContent = 'Kosong';
+      list.append(item);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.append(button('Unduh TXT', () => download(type)));
+    if (!standalone && config) {
+      const link = document.createElement('a');
+      link.className = 'output-link';
+      link.href = endpoint(types[type].path);
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = 'Buka TXT';
+      actions.append(link, button('Salin URL', () => { void copyFeedUrl(type); }));
+    }
+    card.append(head, list, actions);
+    return card;
+  });
+  outputs.replaceChildren(...cards);
+  save.disabled = busy;
+}
+
+async function persist(next) {
+  if (standalone) {
+    feeds = next;
+    try { localStorage.setItem(cacheKey, JSON.stringify(next)); }
+    catch { return ' Penyimpanan browser tidak tersedia. Unduh TXT sebelum menutup halaman.'; }
+    return '';
+  }
+  const result = await fetch(endpoint('/api/artefact'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next)
+  });
+  if (!result.ok) throw new Error(await result.text());
+  feeds = await result.json();
+  return '';
+}
+
+async function update(next, after) {
+  busy = true;
+  render();
+  try { after(await persist(next)); }
+  catch (error) { announce(error.message || 'Indikator gagal disimpan.', true); }
+  finally { busy = false; render(); }
+}
+
+async function removeIndicator(type, entry) {
+  if (busy) return;
+  await update({ ...feeds, [type]: feeds[type].filter(item => item !== entry) },
+    note => announce('Indikator dihapus.' + note, Boolean(note)));
+}
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy) return;
+  const next = Object.fromEntries(feedNames.map(type => [type, [...feeds[type]]]));
+  const invalid = [];
+  let added = 0;
+  let duplicates = 0;
+  for (const raw of input.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean)) {
+    const pair = parseIndicator(raw);
+    if (!pair) { invalid.push(raw); continue; }
+    const [type, entry] = pair;
+    if (next[type].includes(entry)) { duplicates += 1; continue; }
+    if (next[type].length >= 1000) { invalid.push(raw); continue; }
+    next[type].push(entry);
+    added += 1;
+  }
+  const finish = (note = '') => {
+    input.value = invalid.join('\n');
+    const parts = [added + ' disimpan'];
+    if (duplicates) parts.push(duplicates + ' duplikat dilewati');
+    if (invalid.length) parts.push(invalid.length + ' belum disimpan. Periksa format atau batas 1.000 entri per feed');
+    announce(parts.join(' · ') + '.' + note, Boolean(invalid.length || note));
+  };
+  if (added) await update(next, finish);
+  else finish();
+});
+
+async function initialize() {
+  if (standalone) {
+    mode.textContent = 'Mode offline · Unduh TXT untuk membawa hasilnya. URL disimpan sebagai hostname.';
+    try {
+      const cached = JSON.parse(localStorage.getItem(cacheKey) ?? 'null');
+      if (cached && feedNames.every(type => Array.isArray(cached[type]))) feeds = cached;
+    } catch { announce('Penyimpanan browser tidak tersedia. Unduh TXT sebelum menutup halaman.', true); }
+  } else {
+    try {
+      const settings = await fetch('/api/config', { cache: 'no-store' });
+      if (!settings.ok) throw new Error('Konfigurasi Artefact gagal dimuat.');
+      config = await settings.json();
+      if (config.hosted) {
+        const key = 'artefact-publisher-room';
+        room = localStorage.getItem(key);
+        if (!/^[a-f0-9]{32}$/.test(room ?? '')) {
+          room = Array.from(crypto.getRandomValues(new Uint8Array(16)), value =>
+            value.toString(16).padStart(2, '0')).join('');
+          localStorage.setItem(key, room);
+        }
+      }
+      const result = await fetch(endpoint('/api/artefact'), { cache: 'no-store' });
+      if (!result.ok) throw new Error('Feed gagal dimuat. Muat ulang halaman untuk mencoba lagi.');
+      feeds = await result.json();
+    } catch (error) {
+      config = null;
+      announce(error.message, true);
+      render();
+      return;
+    }
+  }
+  busy = false;
+  render();
+}
+void initialize();
+</script>
+</body>
+</html>
